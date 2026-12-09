@@ -30,9 +30,10 @@ class CustomMapTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             MapSpec(1, 10, (0, 0), (0, 1)).build_grid()
         obstacle = Obstacle('Rectangle', 3, 3, 2, 2)
-        MapSpec(10, 10, (0, 0), (9, 9), (obstacle,)*10).build_grid()
-        with self.assertRaises(ValueError):
-            MapSpec(10, 10, (0, 0), (9, 9), (obstacle,)*11).build_grid()
+        MapSpec(10, 10, (0, 0), (9, 9), (obstacle,)*100).build_grid()
+        with self.assertRaisesRegex(ValueError, 'Obstacle 101'):
+            MapSpec(10, 10, (0, 0), (9, 9),
+                    (obstacle,)*100+(Obstacle('Rectangle', 9, 9, 2, 1),)).build_grid()
         with self.assertRaises(ValueError):
             Obstacle('Circle', 2, 2, 3).validate(10, 10)
         with self.assertRaises(ValueError):

@@ -11,3 +11,10 @@ num_samples_per_env: 4
 train_env_size: 1000
 val_env_size: 125
 test_env_size: 125
+# Fraction of maps per split with query-specific ellipse-masked training images.
+ellipsoid_fraction: 0.5
+# Random extra cost as a fraction of the original A* solution length.
+ellipsoid_slack_min: 0.01
+ellipsoid_slack_max: 0.30
+ellipsoid_min_minor_radius: 2.0
+ellipsoid_query_attempts: 50

@@ -18,9 +18,18 @@ class ImageDataset(Dataset):
         with (self.root/'envs.json').open() as stream:
             environments = json.load(stream)
         self.samples = []
+        self.query_images = {}
         for env_index, env in enumerate(environments):
+            images = env.get('query_images')
+            if images is not None and (not isinstance(images, list) or len(images) != len(env['start'])):
+                raise ValueError('query_images must have one filename per start/goal query')
             for query_index, (start, goal) in enumerate(zip(env['start'], env['goal'])):
                 self.samples.append((env_index, query_index, start, goal, tuple(env['env_dims'])))
+                if images is not None:
+                    filename = images[query_index]
+                    if not isinstance(filename, str) or not filename or Path(filename).name != filename:
+                        raise ValueError('query_images entries must be image filenames')
+                    self.query_images[env_index, query_index] = filename
         if limit is not None:
             if limit < 1:
                 raise ValueError('sample limit must be positive')
@@ -34,7 +43,15 @@ class ImageDataset(Dataset):
     def __len__(self):
         return len(self.samples)
 
-    def label_for(self, sample):
+    def occupancy_for(self, sample):
+        env_index, query_index, _, _, shape = sample
+        filename = self.query_images.get((env_index, query_index), '{}.png'.format(env_index))
+        mask = load_binary_map(self.root/'env_imgs'/filename)
+        if mask.shape != shape:
+            raise ValueError('Image dimensions disagree with envs.json')
+        return mask
+
+    def label_for(self, sample, occupancy=None):
         env_index, query_index, _, _, shape = sample
         filename = self.root/'astar_paths'/'{}_{}.txt'.format(env_index, query_index)
         path = np.atleast_2d(np.loadtxt(str(filename), delimiter=',')).astype(int)
@@ -43,7 +60,13 @@ class ImageDataset(Dataset):
             raise ValueError('Invalid path coordinates in {}'.format(filename))
         label = np.zeros(shape, dtype=np.uint8)
         label[path[:, 1], path[:, 0]] = 1
-        return cv2.dilate(label, np.ones((self.path_thickness, self.path_thickness), np.uint8))
+        label = cv2.dilate(label, np.ones((self.path_thickness, self.path_thickness), np.uint8))
+        if (env_index, query_index) in self.query_images:
+            occupancy = self.occupancy_for(sample) if occupancy is None else occupancy
+            if np.any(occupancy[path[:, 1], path[:, 0]] == 0):
+                raise ValueError('A* label path crosses occupied pixels in its query image')
+            label[occupancy == 0] = 0
+        return label
 
     def class_weights(self):
         counts = np.zeros(2, dtype=np.float64)
@@ -56,11 +79,9 @@ class ImageDataset(Dataset):
     def __getitem__(self, index):
         sample = self.samples[index]
         env_index, query_index, start, goal, shape = sample
-        mask = load_binary_map(self.root/'env_imgs'/'{}.png'.format(env_index))
-        if mask.shape != shape:
-            raise ValueError('Image dimensions disagree with envs.json')
+        mask = self.occupancy_for(sample)
         raw = network_input(mask, start, goal)
-        label = self.label_for(sample).astype(np.int64)
+        label = self.label_for(sample, mask).astype(np.int64)
         if self.augment:
             if np.random.random() < 0.5:
                 raw, label = np.flip(raw, -1), np.flip(label, -1)

@@ -16,6 +16,7 @@ class GNGWrapper:
 
     @torch.inference_mode()
     def classify_path_points(self, binary_mask, x_start, x_goal):
+        """Return class predictions and raw probabilities; planners set eligibility."""
         height, width = binary_mask.shape
         raw = pad_to_32(network_input(binary_mask, x_start, x_goal))
         inputs = torch.from_numpy(normalize_input(raw)).unsqueeze(0).to(self.device)

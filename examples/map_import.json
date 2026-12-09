@@ -1,0 +1,11 @@
+{
+  "width": 224,
+  "height": 224,
+  "start": [15, 15],
+  "goal": [208, 208],
+  "clearance": 0,
+  "obstacles": [
+    {"shape": "rectangle", "x": 70, "y": 70, "length": 55, "width": 25},
+    {"shape": "circle", "x": 150, "y": 140, "radius": 20}
+  ]
+}

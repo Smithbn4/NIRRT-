@@ -1,14 +1,22 @@
 
 import queue
+from pathlib import Path
 import threading
+import time
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 import numpy as np
 import plan as planning
+from crazyflie.waypoint_csv import WaypointPlan, save_waypoints
 from path_planning_classes.rrt_base_2d import RRTBase2D
+from path_planning_classes.rrt_star_2d import RRTStar2D
 from path_planning_utils.Astar_with_clearance import AStar
 from path_planning_utils.custom_map import MapSpec, Obstacle, integer
 from path_planning_utils.heatmap import probability_rgb
+from path_planning_utils.map_json import load_map_json
+
+
+WAYPOINT_PLANNERS = {'Neural (NRRT* / NIRRT*)': 'nrrt', 'RRT*': 'rrt', 'A*': 'astar'}
 
 
 class MapCanvas(tk.Canvas):
@@ -19,14 +27,18 @@ class MapCanvas(tk.Canvas):
         self.grid_map = self.spec = None
         self.paths = []
         self.heatmap = None
+        self.neural_mask = None
         self.photo = None
         self.bind('<Configure>', lambda event: self.redraw())
 
-    def show(self, grid, spec, paths=(), heatmap=None):
+    def show(self, grid, spec, paths=(), heatmap=None, neural_mask=None):
         self.grid_map, self.spec, self.paths = grid, spec, paths
         if heatmap is not None and heatmap.shape != grid.binary_mask.shape:
             raise ValueError('Heatmap dimensions must match the occupancy map')
         self.heatmap = heatmap
+        if neural_mask is not None and neural_mask.shape != grid.binary_mask.shape:
+            raise ValueError('Neural eligibility dimensions must match the occupancy map')
+        self.neural_mask = neural_mask
         self.redraw()
 
     def redraw(self):
@@ -47,6 +59,11 @@ class MapCanvas(tk.Canvas):
         rgb = np.full((ph, pw, 3), 255, dtype=np.uint8)
         if self.heatmap is not None:
             rgb = probability_rgb(self.heatmap[np.ix_(ys, xs)])
+        if self.neural_mask is not None:
+            eligible = self.neural_mask[np.ix_(ys, xs)]
+            rgb[~eligible] = (237, 240, 244)
+            if self.heatmap is None:
+                rgb[eligible] = (141, 217, 198)
         rgb[~valid] = (218, 224, 231)
         rgb[~free] = (40, 48, 62)
         ppm = 'P6\n{} {}\n255\n'.format(pw, ph).encode()+rgb.tobytes()
@@ -56,6 +73,18 @@ class MapCanvas(tk.Canvas):
 
         def position(point):
             return ox+(point[0]+0.5)*pw/width, oy+(point[1]+0.5)*ph/height
+
+        if hasattr(self.grid_map, 'boundary_points'):
+            segment = []
+            for point in self.grid_map.boundary_points(361):
+                if -0.5 <= point[0] <= width-0.5 and -0.5 <= point[1] <= height-0.5:
+                    segment.extend(position(point))
+                else:
+                    if len(segment) >= 4:
+                        self.create_line(*segment, fill='#c032bb', width=2)
+                    segment = []
+            if len(segment) >= 4:
+                self.create_line(*segment, fill='#c032bb', width=2)
 
         for path, color, dash in self.paths:
             if len(path) > 1:
@@ -74,7 +103,7 @@ class MapCanvas(tk.Canvas):
 class PlanningApp:
     def __init__(self, root):
         self.root = root
-        root.title('Custom map planner — Neural NRRT* and A*')
+        root.title('Custom map planner — A*, RRT*, and neural NRRT* / NIRRT*')
         root.geometry('1320x960')
         root.minsize(1080, 840)
         self.events = queue.Queue()
@@ -85,14 +114,25 @@ class PlanningApp:
         self.results = {}
         self.history = []
         self.heatmap = None
+        self.neural_mask = None
         self.heatmap_seconds = None
         self.neural_error = None
+        self.refinement_grid = None
+        self.refinement_updates = 0
+        self.refinement_seconds = 0.0
+        self.pruned_vertices = 0
+        self.invalidated_solutions = 0
+        self.live_path = np.empty((0, 2))
+        self.ellipsoid_refinement = tk.BooleanVar(value=False)
+        self.dynamic_neural_threshold = tk.BooleanVar(value=False)
+        self.effective_neural_threshold = None
         self._network = None  # Loaded once, reused by subsequent worker runs.
         self.inputs = {}
         self.editable = []
-        self.status = tk.StringVar(value='Set map dimensions, endpoints, and up to 10 obstacles.')
+        self.status = tk.StringVar(value='Set map dimensions, endpoints, and obstacles.')
         self._build_ui()
-        for name in ('width', 'height', 'sx', 'sy', 'gx', 'gy', 'clearance'):
+        self._sync_search_controls()
+        for name in ('width', 'height', 'sx', 'sy', 'gx', 'gy', 'clearance', 'neural_threshold'):
             self.inputs[name].trace_add('write', lambda *args: self._invalidate())
         self.preview()
         root.protocol('WM_DELETE_WINDOW', self.close)
@@ -139,8 +179,10 @@ class PlanningApp:
             self._entry(map_box, label, name, value, row)
         ttk.Label(map_box, text='Origin: top-left. x → right, y → down.\nInteger coordinates; width/height ≥ 2.',
                   justify='left').grid(row=len(fields), column=0, columnspan=2, sticky='w', padx=5, pady=5)
+        self._button(map_box, 'Import JSON map…', self.import_json).grid(
+            row=len(fields)+1, column=0, columnspan=2, sticky='ew', padx=5, pady=5)
 
-        obstacle_box = ttk.LabelFrame(controls, text='Obstacles (maximum 10)', padding=5)
+        obstacle_box = ttk.LabelFrame(controls, text='Obstacles', padding=5)
         obstacle_box.pack(fill='x', pady=(0, 8))
         self.kind = tk.StringVar(value='Rectangle')
         self.kind_box = ttk.Combobox(obstacle_box, textvariable=self.kind,
@@ -157,29 +199,75 @@ class PlanningApp:
         self._button(obstacle_box, 'Add obstacle', self.add_obstacle).grid(row=5, column=0, columnspan=2, sticky='ew', pady=5)
         self.obstacle_list = tk.Listbox(obstacle_box, height=5, width=34, exportselection=False)
         self.obstacle_list.grid(row=6, column=0, columnspan=2, sticky='ew')
+        obstacle_scroll = ttk.Scrollbar(obstacle_box, orient='vertical', command=self.obstacle_list.yview)
+        obstacle_scroll.grid(row=6, column=2, sticky='ns')
+        self.obstacle_list.configure(yscrollcommand=obstacle_scroll.set)
         self._button(obstacle_box, 'Remove selected', self.remove_obstacle).grid(row=7, column=0, pady=5)
         self._button(obstacle_box, 'Clear all', self.clear_obstacles).grid(row=7, column=1, pady=5)
-        self.obstacle_count = ttk.Label(obstacle_box, text='0 / 10 obstacles')
+        self.obstacle_count = ttk.Label(obstacle_box, text='0 obstacles')
         self.obstacle_count.grid(row=8, column=0, columnspan=2, sticky='w')
 
-        solver_box = ttk.LabelFrame(controls, text='NRRT* search settings', padding=5)
+        solver_box = ttk.LabelFrame(controls, text='RRT* and neural search settings', padding=5)
         solver_box.pack(fill='x', pady=(0, 8))
         for row, (label, name, value) in enumerate([
                 ('Iteration budget', 'iterations', 1500), ('Step length', 'step', 15),
-                ('Random seed', 'seed', 100), ('Neural sampling rate', 'neural_rate', 0.5)]):
+                ('Random seed', 'seed', 100), ('Neural sampling rate', 'neural_rate', 0.5),
+                ('Min neural probability', 'neural_threshold', 0.5)]):
             self._entry(solver_box, label, name, value, row)
+        self.refinement_interval_entry = self._entry(
+            solver_box, 'Ellipse refresh (iters)', 'refinement_interval', 5, 5)
+        self.dynamic_threshold_check = ttk.Checkbutton(solver_box, text='Auto min P: median of P > 10%',
+                                                       variable=self.dynamic_neural_threshold, command=self.preview)
+        self.dynamic_threshold_check.grid(row=6, column=0, columnspan=2, sticky='w', pady=5)
+        self.editable.append(self.dynamic_threshold_check)
         self.stop_first = tk.BooleanVar(value=False)
-        check = ttk.Checkbutton(solver_box, text='Stop at first NRRT* path', variable=self.stop_first)
-        check.grid(row=4, column=0, columnspan=2, sticky='w', pady=5)
-        self.editable.append(check)
-        ttk.Label(solver_box, text='0.5 = 50% neural corridor samples\nand 50% global free-space samples.',
-                  justify='left').grid(row=5, column=0, columnspan=2, sticky='w', padx=5, pady=4)
+        self.stop_first_check = ttk.Checkbutton(solver_box, text='Stop at first RRT* / NRRT* path', variable=self.stop_first)
+        self.stop_first_check.grid(row=7, column=0, columnspan=2, sticky='w', pady=5)
+        self.editable.append(self.stop_first_check)
+        ttk.Label(solver_box, text='Rate: chance of a neural target selection.\n'
+                  'Min probability: pixels eligible for selection.\n'
+                  'Empty neural selections are skipped.\n'
+                  'Rate 1: every path edge must meet min P.\n'
+                  'Lower rates allow edges through free space.',
+                  justify='left').grid(row=8, column=0, columnspan=2, sticky='w', padx=5, pady=4)
+        ttk.Label(solver_box, text='Ellipsoid neural refinement').grid(
+            row=9, column=0, columnspan=2, sticky='w', padx=5, pady=(8, 3))
+        switches = ttk.Frame(solver_box)
+        switches.grid(row=10, column=0, columnspan=2, sticky='w', padx=5)
+        for text, enabled in [('On', True), ('Off', False)]:
+            switch = ttk.Radiobutton(switches, text=text, value=enabled,
+                                     variable=self.ellipsoid_refinement, command=self._refinement_changed)
+            switch.pack(side='left', padx=(0, 18))
+            self.editable.append(switch)
+        ttk.Label(solver_box, text='On: after the first path, mask to its ellipse,\n'
+                  'rerun the network, and refine inside it.\n'
+                  'Later refreshes wait the selected interval\n'
+                  'and run only when a shorter path is found.\n'
+                  'Off: use the original NRRT* search.', justify='left').grid(
+            row=11, column=0, columnspan=2, sticky='w', padx=5, pady=5)
         buttons = ttk.Frame(controls)
         buttons.pack(fill='x')
         self._button(buttons, 'Preview map', self.preview).pack(side='left', expand=True, fill='x')
-        self._button(buttons, 'Solve both', self.solve).pack(side='left', expand=True, fill='x', padx=3)
+        self._button(buttons, 'Solve all', self.solve).pack(side='left', expand=True, fill='x', padx=3)
         self.cancel_button = ttk.Button(buttons, text='Cancel', command=self.cancel, state='disabled')
         self.cancel_button.pack(side='left')
+
+        flight_box = ttk.LabelFrame(controls, text='Crazyflie waypoint CSV', padding=5)
+        flight_box.pack(fill='x', pady=(8, 0))
+        ttk.Label(flight_box, text='Path to export').grid(row=0, column=0, sticky='w', padx=5)
+        self.waypoint_planner = tk.StringVar(value='Neural (NRRT* / NIRRT*)')
+        self.waypoint_planner_box = ttk.Combobox(
+            flight_box, textvariable=self.waypoint_planner, values=list(WAYPOINT_PLANNERS),
+            state='readonly', width=22)
+        self.waypoint_planner_box.grid(row=0, column=1, sticky='ew', padx=5, pady=3)
+        self._entry(flight_box, 'Meters per pixel', 'meters_per_pixel', 0.01, 1)
+        self._entry(flight_box, 'Start heading (deg)', 'start_heading_deg', 0, 2)
+        ttk.Label(flight_box, text='1 cm per pixel = 0.01 m/pixel.\n'
+                  'Initial nose direction on the map:\n'
+                  '0 = right, 90 = up, 180 = left, -90 = down.', justify='left').grid(
+            row=3, column=0, columnspan=2, sticky='w', padx=5, pady=5)
+        self._button(flight_box, 'Export waypoint CSV…', self.export_waypoints).grid(
+            row=4, column=0, columnspan=2, sticky='ew', padx=5, pady=5)
 
         main = ttk.Frame(self.root, padding=(4, 8, 12, 8))
         main.grid(row=0, column=1, sticky='nsew')
@@ -190,19 +278,23 @@ class PlanningApp:
         maps.columnconfigure((0, 1), weight=1, uniform='map')
         maps.rowconfigure(0, weight=1)
         self.views = []
-        for column, title in enumerate(['Custom map (unsolved)', 'Solved map — NRRT* red / A* blue dashed']):
+        for column, title in enumerate(['Original map — A* blue dashed / RRT* green', 'Neural map — NRRT* red']):
             box = ttk.LabelFrame(maps, text=title, padding=4)
             box.grid(row=0, column=column, sticky='nsew', padx=(0, 6))
             view = MapCanvas(box)
             view.pack(fill='both', expand=True)
             self.views.append(view)
-        ttk.Label(main, text='S: start   G: goal   Dark: obstacle   Gray: clearance margin',
+        ttk.Label(main, text='Paths: A* blue dashed / RRT* green / Neural red\n'
+                  'S: start   G: goal   Dark: obstacle / outside ellipse   Gray: clearance   Magenta: ellipse',
                   foreground='#506070').grid(row=1, column=0, sticky='w', pady=5)
         heatmap_box = ttk.Frame(main)
         heatmap_box.grid(row=2, column=0, sticky='ew', pady=(0, 5))
         self.show_heatmap = tk.BooleanVar(value=True)
         ttk.Checkbutton(heatmap_box, text='Show neural probability heatmap',
                         variable=self.show_heatmap, command=self._show_solution).pack(side='left')
+        self.show_eligible = tk.BooleanVar(value=False)
+        ttk.Checkbutton(heatmap_box, text='Eligible pixels only',
+                        variable=self.show_eligible, command=self._show_solution).pack(side='left', padx=8)
         legend = tk.Canvas(heatmap_box, width=200, height=32, highlightthickness=0)
         legend.pack(side='left', padx=10)
         for index, color in enumerate(probability_rgb(np.linspace(0, 1, 160))):
@@ -210,23 +302,24 @@ class PlanningApp:
                                fill='#{:02x}{:02x}{:02x}'.format(*color))
         for x, label in [(20, '0'), (100, '0.5'), (180, '1')]:
             legend.create_text(x, 24, text=label)
-        self.heatmap_status = tk.StringVar(value='Neural path probability; appears after Solve both.')
+        self.heatmap_status = tk.StringVar(value='Neural path probability; appears after Solve all.')
         ttk.Label(main, textvariable=self.heatmap_status, wraplength=740,
                   foreground='#506070').grid(row=3, column=0, sticky='w', pady=(0, 5))
-        self.metrics = ttk.Treeview(main, columns=('metric', 'nrrt', 'astar'), show='headings', height=10,
+        self.metrics = ttk.Treeview(main, columns=('metric', 'astar', 'rrt', 'nrrt'), show='headings', height=17,
                                    selectmode='none')
-        for name, title, width in [('metric', 'Measured metric', 220), ('nrrt', 'NRRT* (neural-guided)', 235), ('astar', 'A* (8 neighbors)', 200)]:
+        for name, title, width in [('metric', 'Measured metric', 220), ('astar', 'A* (8 neighbors)', 170),
+                                   ('rrt', 'RRT* (traditional)', 185), ('nrrt', 'NRRT* (neural-guided)', 210)]:
             self.metrics.heading(name, text=title)
             self.metrics.column(name, width=width, minwidth=100)
         self.metrics.grid(row=4, column=0, sticky='ew')
         self._update_metrics()
-        chart_box = ttk.LabelFrame(main, text='NRRT* convergence — best path length over search time', padding=3)
+        chart_box = ttk.LabelFrame(main, text='Neural planner — best observed path length over search time', padding=3)
         chart_box.grid(row=5, column=0, sticky='ew', pady=8)
         self.chart = tk.Canvas(chart_box, height=130, background='white', highlightthickness=0)
         self.chart.pack(fill='x')
         self.chart.bind('<Configure>', lambda event: self._draw_history())
-        ttk.Label(main, text='Last improvement is the time the final best length was first reached; it does not prove convergence.\n'
-                            'Search times exclude model setup; inclusive times add it. Lengths are in pixels.',
+        ttk.Label(main, text='Solution times and chart record paths observed during search; the displayed path must satisfy the current mask.\n'
+                            'At rate 1, refreshed probabilities may invalidate earlier paths. Search includes ellipse updates.',
                   wraplength=740, foreground='#506070').grid(row=6, column=0, sticky='w')
         ttk.Label(self.root, textvariable=self.status, padding=8, wraplength=1050).grid(row=1, column=0, columnspan=2, sticky='ew')
 
@@ -234,6 +327,19 @@ class PlanningApp:
         circle = self.kind.get() == 'Circle'
         self.size_label.configure(text='Radius' if circle else 'Length along x')
         self.obstacle_width_entry.configure(state='disabled' if circle or self.busy else 'normal')
+
+    def _refinement_changed(self):
+        if self.ellipsoid_refinement.get():
+            self.stop_first.set(False)
+        self._sync_search_controls()
+        self.preview()
+
+    def _sync_search_controls(self):
+        # Refinement must continue past the first feasible path.
+        self.stop_first_check.configure(
+            state='disabled' if self.busy or self.ellipsoid_refinement.get() else 'normal')
+        self.refinement_interval_entry.configure(
+            state='disabled' if self.busy or not self.ellipsoid_refinement.get() else 'normal')
 
     def _number(self, name, label, minimum=0):
         return integer(self.inputs[name].get(), label, minimum)
@@ -254,13 +360,11 @@ class PlanningApp:
         for obstacle in self.obstacles:
             dimensions = 'r={}'.format(obstacle.size) if obstacle.kind == 'Circle' else '{} × {}'.format(obstacle.size, obstacle.width)
             self.obstacle_list.insert('end', '{} ({}, {}) {}'.format(obstacle.kind, obstacle.x, obstacle.y, dimensions))
-        self.obstacle_count.configure(text='{} / 10 obstacles'.format(len(self.obstacles)))
+        self.obstacle_count.configure(text='{} obstacles'.format(len(self.obstacles)))
         self._invalidate()
 
     def add_obstacle(self):
         try:
-            if len(self.obstacles) >= 10:
-                raise ValueError('Remove an obstacle before adding another (maximum 10).')
             obstacle = Obstacle(self.kind.get(), self._number('ox', 'Obstacle x'), self._number('oy', 'Obstacle y'),
                                 self._number('size', 'Length / radius', 1),
                                 self._number('ow', 'Rectangle width', 1) if self.kind.get() == 'Rectangle' else 1)
@@ -280,16 +384,84 @@ class PlanningApp:
         self.obstacles.clear()
         self._refresh_obstacles()
 
+    def import_json(self):
+        if self.busy:
+            return
+        filename = filedialog.askopenfilename(parent=self.root, title='Import JSON map',
+                                              filetypes=[('JSON maps', '*.json'), ('All files', '*')])
+        if not filename:
+            return
+        try:
+            defaults = dict(width=self.inputs['width'].get(), height=self.inputs['height'].get(),
+                            start=[self.inputs['sx'].get(), self.inputs['sy'].get()],
+                            goal=[self.inputs['gx'].get(), self.inputs['gy'].get()],
+                            clearance=self.inputs['clearance'].get())
+            spec = load_map_json(filename, defaults)
+            grid = spec.build_grid()  # Validate occupancy/endpoints before applying any edits.
+        except (OSError, ValueError, MemoryError) as error:
+            self._error('Cannot import JSON map: {}'.format(error))
+            return
+        for name, number in dict(width=spec.width, height=spec.height,
+                                 sx=spec.start[0], sy=spec.start[1],
+                                 gx=spec.goal[0], gy=spec.goal[1], clearance=spec.clearance).items():
+            self.inputs[name].set(str(number))
+        self.obstacles = list(spec.obstacles)
+        self._refresh_obstacles()
+        self.spec, self.grid = spec, grid
+        for view in self.views:
+            view.show(grid, spec)
+        self.status.set('Imported {}: {} × {} pixels, {} obstacles. Ready to solve.'.format(
+            Path(filename).name, spec.width, spec.height, len(spec.obstacles)))
+
+    def export_waypoints(self):
+        if self.busy:
+            return
+        try:
+            result = self.results.get(WAYPOINT_PLANNERS[self.waypoint_planner.get()])
+            if self.spec is None or self.grid is None or result is None or not len(result['path']):
+                raise ValueError('Solve the map and select a planner with a completed path before exporting')
+            path = result['path']
+            self._validate_path(self.grid, self.spec, path)
+            plan = WaypointPlan(tuple(map(tuple, path)), self.spec.start,
+                                self.inputs['meters_per_pixel'].get(),
+                                self.inputs['start_heading_deg'].get())
+            radius = max(np.hypot(x, y) for x, y in plan.estimator_waypoints())
+            folder = Path(__file__).resolve().parent/'crazyflie'
+            filename = filedialog.asksaveasfilename(
+                parent=self.root, title='Export Crazyflie waypoint CSV',
+                initialdir=str(folder),
+                initialfile='map_waypoints.csv', defaultextension='.csv',
+                filetypes=[('Waypoint CSV', '*.csv'), ('All files', '*')])
+            if not filename:
+                return
+            save_waypoints(filename, plan)
+            self.status.set('Exported {} waypoints from {} to {}. Scale: {:g} m/px; '
+                            'start heading: {:g}°; furthest waypoint: {:.3f} m from start.'.format(
+                                len(plan.points), self.waypoint_planner.get(), filename,
+                                plan.meters_per_pixel, plan.start_heading_deg, radius))
+        except (OSError, ValueError, RuntimeError) as error:
+            self._error('Cannot export waypoints: {}'.format(error))
+
     def _invalidate(self):
+        self.effective_neural_threshold = None
         self.grid = self.spec = None
         self.results.clear()
         self.history.clear()
         self.heatmap = None
+        self.neural_mask = None
         self.heatmap_seconds = None
         self.neural_error = None
-        self.heatmap_status.set('Neural path probability; appears after Solve both.')
+        self.refinement_grid = None
+        self.refinement_updates = 0
+        self.refinement_seconds = 0.0
+        self.pruned_vertices = 0
+        self.invalidated_solutions = 0
+        self.live_path = np.empty((0, 2))
+        self.heatmap_status.set('Neural path probability; appears after Solve all.')
         for view in self.views:
             view.show(None, None)
+        self.views[0].master.configure(text='Original map — A* blue dashed / RRT* green')
+        self.views[1].master.configure(text='Neural map — NRRT* red')
         self._update_metrics()
         self._draw_history()
         self.status.set('Map edited. Preview or solve to apply the current inputs.')
@@ -313,9 +485,11 @@ class PlanningApp:
         for widget in self.editable:
             widget.configure(state='disabled' if busy else 'normal')
         self.kind_box.configure(state='disabled' if busy else 'readonly')
+        self.waypoint_planner_box.configure(state='disabled' if busy else 'readonly')
         self.obstacle_list.configure(state='disabled' if busy else 'normal')
         self.cancel_button.configure(state='normal' if busy else 'disabled')
         self._shape_changed()
+        self._sync_search_controls()
 
     def solve(self):
         if self.busy:
@@ -323,6 +497,8 @@ class PlanningApp:
         try:
             spec = self._read_spec()
             iterations = self._number('iterations', 'Iteration budget', 1)
+            refinement_interval = (self._number('refinement_interval', 'Ellipse refresh interval', 1)
+                                   if self.ellipsoid_refinement.get() else 5)
             seed = self._number('seed', 'Random seed')
             if seed > 2**32-1:
                 raise ValueError('Random seed must be between 0 and 4294967295')
@@ -332,6 +508,9 @@ class PlanningApp:
             neural_rate = float(self.inputs['neural_rate'].get())
             if not 0 < neural_rate <= 1:
                 raise ValueError('NRRT* neural sampling rate must be greater than 0 and at most 1')
+            neural_threshold = float(self.inputs['neural_threshold'].get())
+            if not 0 <= neural_threshold <= 1:
+                raise ValueError('Minimum neural probability must be between 0 and 1')
         except ValueError as error:
             self._error(error)
             return
@@ -340,9 +519,13 @@ class PlanningApp:
         self._set_busy(True)
         self.status.set('Building the full-resolution occupancy map…')
         threading.Thread(target=self._worker,
-                         args=(spec, iterations, step, seed, self.stop_first.get(), neural_rate), daemon=True).start()
+                         args=(spec, iterations, step, seed, self.stop_first.get(), neural_rate,
+                               self.ellipsoid_refinement.get(), neural_threshold,
+                               refinement_interval, self.dynamic_neural_threshold.get()), daemon=True).start()
 
-    def _worker(self, spec, iterations, step, seed, stop_first, neural_rate):
+    def _worker(self, spec, iterations, step, seed, stop_first, neural_rate,
+                ellipsoid_refinement=False, neural_probability_threshold=0.5, refinement_interval=5,
+                dynamic_neural_threshold=False):
         """Queue plain data; every Tk operation stays on the main thread."""
         try:
             grid = spec.build_grid()
@@ -350,7 +533,7 @@ class PlanningApp:
             if self.cancel_event.is_set():
                 return
             self.events.put(('status', 'Solving A*…'))
-            # Both algorithms use exactly the same inflated occupancy mask.
+            # All solvers start from the same original occupancy and clearance.
             astar = AStar(spec.start, spec.goal, grid.valid_mask, 0, 'euclidean')
             path, _ = astar.searching(cancel_check=self.cancel_event.is_set,
                                      progress_callback=lambda count: self.events.put(('status', 'Solving A*: {:,} cells visited…'.format(count))))
@@ -361,39 +544,96 @@ class PlanningApp:
                              visited=len(astar.CLOSED)))))
             if self.cancel_event.is_set():
                 return
+            self.events.put(('status', 'Solving traditional RRT* with uniform free-space sampling…'))
+            started = time.perf_counter()
+            np.random.seed(seed)
+            rrt = RRTStar2D(spec.start, spec.goal, step, iterations, grid)
+            rrt_setup_seconds = time.perf_counter()-started
+            planning.run_planner(rrt, stop_on_first=stop_first,
+                cancel_check=self.cancel_event.is_set,
+                progress_callback=lambda current: self.events.put(('status',
+                    'RRT*: {:,} / {:,} iterations; {} path improvements recorded.'.format(
+                        current.iterations_run, iterations, len(current.convergence_history)))))
+            self.events.put(('result', ('rrt', self._tree_result(rrt, rrt_setup_seconds,
+                             neural_samples=0, uniform_samples=rrt.iterations_run))))
+            if self.cancel_event.is_set():
+                return
             self.events.put(('status', 'Preparing NRRT*: loading model and predicting its sampling corridor…'))
+
+            def refinement(current, stage):
+                parent = current.search_goal_parent()
+                self.events.put(('refinement', dict(stage=stage, grid=current.informed_env,
+                                 scores=current.path_score if stage == 'guidance' else None,
+                                 path=current.extract_path(parent) if parent is not None else np.empty((0, 2)),
+                                 history=list(current.convergence_history),
+                                 updates=current.refinement_updates, seconds=current.refinement_seconds,
+                                 points=len(current.guidance), rate=current.neural_sample_rate,
+                                 mask=current.neural_mask if stage == 'guidance' else None,
+                                 threshold=current.neural_probability_threshold,
+                                 threshold_source=current.threshold_source,
+                                 interval=current.refinement_interval, iteration=current.iterations_run,
+                                 pruned=current.pruned_vertices, invalidated=current.invalidated_solutions)))
+
             # Both entry points use plan.py's pipeline. Constructor inference
             # supplies both the planner's sampling corridor and the overlay.
             setup = planning.prepare_planner(grid, spec.start, spec.goal, step_len=step,
                                               iterations=iterations, seed=seed, device='cpu',
-                                              neural_sample_rate=neural_rate, wrapper=self._network)
+                                              neural_sample_rate=neural_rate, wrapper=self._network,
+                                              ellipsoid_refinement=ellipsoid_refinement,
+                                              refinement_callback=refinement,
+                                              neural_probability_threshold=neural_probability_threshold,
+                                              refinement_interval=refinement_interval,
+                                              dynamic_neural_threshold=dynamic_neural_threshold)
             self._network = setup.wrapper
             planner = setup.planner
             self.events.put(('guidance', dict(scores=planner.path_score, seconds=setup.seconds,
-                             points=len(planner.guidance), rate=planner.neural_sample_rate)))
+                             points=len(planner.guidance), rate=planner.neural_sample_rate,
+                             mask=planner.neural_mask, threshold=planner.neural_probability_threshold,
+                             threshold_source=planner.threshold_source,
+                             candidate_count=planner.dynamic_threshold_candidate_count)))
             if self.cancel_event.is_set():
                 return
-            self.events.put(('status', 'Solving NRRT* with neural-guided sampling…'))
+            self.events.put(('status', 'Solving NRRT*; waiting for its first path to start ellipsoid refinement…'
+                             if ellipsoid_refinement else 'Solving NRRT* with neural-guided sampling…'))
 
             def progress(current):
                 # Copy mutable history before handing it to the UI thread.
                 self.events.put(('progress', (current.iterations_run, iterations, list(current.convergence_history))))
 
-            path = planning.run_planner(planner, stop_on_first=stop_first, progress_callback=progress,
-                                        cancel_check=self.cancel_event.is_set)
-            self.events.put(('result', ('nrrt', dict(path=path, seconds=planner.planning_seconds,
-                             length=planner.get_path_len(path), first=planner.first_solution_seconds,
-                             best=planner.best_solution_seconds, cancelled=planner.cancelled,
-                             iterations=planner.iterations_run, history=list(planner.convergence_history),
-                             setup_seconds=setup.seconds, total_seconds=setup.seconds+planner.planning_seconds,
-                             first_with_setup=(setup.seconds+planner.first_solution_seconds
-                                               if planner.first_solution_seconds is not None else None),
+            planning.run_planner(planner, stop_on_first=stop_first, progress_callback=progress,
+                                 cancel_check=self.cancel_event.is_set)
+            self.events.put(('result', ('nrrt', self._tree_result(planner, setup.seconds,
                              guidance_points=len(planner.guidance), neural_rate=planner.neural_sample_rate,
-                             neural_samples=planner.neural_samples, uniform_samples=planner.uniform_samples))))
+                             neural_samples=planner.neural_samples, uniform_samples=planner.uniform_samples,
+                             neural_probability_threshold=planner.neural_probability_threshold,
+                             dynamic_neural_threshold=planner.dynamic_neural_threshold,
+                             threshold_source=planner.threshold_source,
+                             dynamic_threshold_candidate_count=planner.dynamic_threshold_candidate_count,
+                             skipped_neural_samples=planner.skipped_neural_samples,
+                             strict_neural_path=planner.neural_sample_rate == 1,
+                             pruned_vertices=planner.pruned_vertices,
+                             invalidated_solutions=planner.invalidated_solutions,
+                             ellipsoid_refinement=ellipsoid_refinement,
+                             refinement_updates=getattr(planner, 'refinement_updates', 0),
+                             refinement_seconds=getattr(planner, 'refinement_seconds', 0.0),
+                             refinement_interval=refinement_interval,
+                             refinement_iterations=list(getattr(planner, 'refinement_iterations', []))))))
         except Exception as error:
             self.events.put(('error', '{}: {}'.format(type(error).__name__, error)))
         finally:
             self.events.put(('done', None))
+
+    @staticmethod
+    def _tree_result(planner, setup_seconds, **extra):
+        result = dict(path=planner.path, seconds=planner.planning_seconds,
+                      length=planner.get_path_len(planner.path), first=planner.first_solution_seconds,
+                      best=planner.best_solution_seconds, cancelled=planner.cancelled,
+                      iterations=planner.iterations_run, history=list(planner.convergence_history),
+                      setup_seconds=setup_seconds, total_seconds=setup_seconds+planner.planning_seconds,
+                      first_with_setup=(setup_seconds+planner.first_solution_seconds
+                                        if planner.first_solution_seconds is not None else None))
+        result.update(extra)
+        return result
 
     @staticmethod
     def _validate_path(grid, spec, path):
@@ -414,21 +654,74 @@ class PlanningApp:
                     self.status.set(data)
                 elif event == 'guidance':
                     self.heatmap, self.heatmap_seconds = data['scores'], data['seconds']
+                    self.effective_neural_threshold = data['threshold']
+
+                    np.savetxt(
+                        Path(__file__).resolve().parent / "heatmap_probabilities.csv",
+                        self.heatmap,
+                        delimiter = ",",
+                        fmt = "%.8g",
+                    )
+
+                    self.neural_mask = data['mask']
                     if data['points']:
-                        self.heatmap_status.set('NRRT* guidance: {:,} valid corridor pixels; {:.0%} neural / {:.0%} global sampling. Model + guidance: {:.3f} s.'.format(
-                            data['points'], data['rate'], 1-data['rate'], self.heatmap_seconds))
+                        self.heatmap_status.set('NRRT* guidance: {:,} free pixels with P ≥ {:g}; {:.0%} neural / {:.0%} uniform selections. Model + guidance: {:.3f} s.'.format(
+                            data['points'], data['threshold'], data['rate'], 1-data['rate'], self.heatmap_seconds))
                     else:
-                        self.heatmap_status.set('No predicted corridor pixels survive clearance. NRRT* is using its global-sampling fallback. Model + guidance: {:.3f} s.'.format(self.heatmap_seconds))
+                        self.heatmap_status.set('No free pixels meet P ≥ {:g}. Neural selections are skipped; uniform selection rate: {:.0%}. Model + guidance: {:.3f} s.'.format(
+                            data['threshold'], 1-data['rate'], self.heatmap_seconds))
+                    if data['rate'] == 1:
+                        self.heatmap_status.set(self.heatmap_status.get()+' Every path edge must also meet the probability threshold.')
+                    if data['threshold_source'] == 'initial_median':
+                        self.heatmap_status.set(self.heatmap_status.get()+
+                            ' Auto minimum fixed for this solve: median of {:,} initial pixels with P > 10%.'.format(data['candidate_count']))
+                    elif data['threshold_source'] == 'manual_fallback':
+                        self.heatmap_status.set(self.heatmap_status.get()+
+                            ' No initial pixels above 10%; manual minimum retained for this solve.')
+                    self._update_metrics()
                     self._show_solution()
+                elif event == 'refinement':
+                    self.refinement_grid = data['grid']
+                    self.refinement_updates, self.refinement_seconds = data['updates'], data['seconds']
+                    self.pruned_vertices, self.invalidated_solutions = data['pruned'], data['invalidated']
+                    self.live_path, self.history = data['path'], data['history']
+                    self.heatmap = data['scores']
+                    self.effective_neural_threshold = data['threshold']
+                    self.neural_mask = data['mask']
+                    if data['stage'] == 'mask':
+                        self.status.set('NIRRT*: path found; masking the ellipse and rerunning neural inference…')
+                        self.heatmap_status.set('Ellipse update {}: outside pixels are obstacles. Predicting a new corridor…'.format(data['updates']))
+                    else:
+                        sampling = ('{:,} eligible pixels; {:.0%} neural / {:.0%} uniform selections'.format(
+                            data['points'], data['rate'], 1-data['rate']) if data['points'] else
+                            'empty corridor; neural selections skipped; {:.0%} uniform selections'.format(1-data['rate']))
+                        self.heatmap_status.set('NIRRT* ellipse update {} (best length {:.3f} px): {}. '
+                            'Minimum P: {:g}. Refresh checks every {} iterations. Refinement: {:.3f} s.'.format(
+                                data['updates'], self.refinement_grid.best_length, sampling, data['threshold'], data['interval'], data['seconds']))
+                        if data['rate'] == 1:
+                            self.heatmap_status.set(self.heatmap_status.get()+
+                                ' All edges must meet minimum P; {} earlier solutions invalidated.'.format(data['invalidated']))
+                        if data['threshold_source'] == 'initial_median':
+                            self.heatmap_status.set(self.heatmap_status.get()+' Auto minimum remains fixed from the initial heatmap.')
+                    self._update_metrics()
+                    self._show_solution()
+                    self._draw_history()
                 elif event == 'progress':
                     count, total, self.history = data
-                    self.status.set('NRRT*: {:,} / {:,} iterations; {} path improvements recorded.'.format(count, total, len(self.history)))
+                    mode = 'NIRRT* (inside ellipse)' if self.refinement_grid is not None else 'NRRT*'
+                    self.status.set('{}: {:,} / {:,} iterations; {} path improvements recorded.'.format(mode, count, total, len(self.history)))
                     self._draw_history()
                 elif event == 'result':
                     name, result = data
                     self.results[name] = result
                     if name == 'nrrt':
                         self.history = result['history']
+                        if not len(result['path']) and result['invalidated_solutions']:
+                            self.heatmap_status.set(self.heatmap_status.get()+
+                                ' Earlier paths failed the refreshed probability constraint and were removed.')
+                        elif len(result['path']) and not result['guidance_points']:
+                            self.heatmap_status.set(self.heatmap_status.get()+
+                                ' A feasible path is retained; the probability cutoff applies to sample targets.')
                     self._update_metrics()
                     self._show_solution()
                     self._draw_history()
@@ -441,23 +734,31 @@ class PlanningApp:
                 elif event == 'done':
                     self._set_busy(False)
                     if self.cancel_event.is_set():
-                        self.status.set('Cancelled. Completed results and any NRRT* path found so far are shown.')
-                    elif len(self.results) == 2:
-                        self.status.set('Finished: NRRT* (plan.py neural-guided pipeline) compared with A*.')
+                        self.status.set('Cancelled. Completed results and currently valid paths are shown.')
+                    elif len(self.results) == 3:
+                        mode = 'NIRRT* with ellipsoid neural refinement' if self.ellipsoid_refinement.get() else 'NRRT*'
+                        self.status.set('Finished: A*, traditional RRT*, and {} compared.'.format(mode))
         except queue.Empty:
             pass
         self.root.after(80, self._poll)
 
     def _show_solution(self):
-        paths = [(self.results[key]['path'], color, dash) for key, color, dash in
-                 [('nrrt', '#d03b3b', ()), ('astar', '#1768cc', (5, 3))] if key in self.results]
-        self.views[1].show(self.grid, self.spec, paths,
-                           self.heatmap if self.show_heatmap.get() else None)
+        baseline_paths = [(self.results[key]['path'], color, dash) for key, color, dash in
+                          [('astar', '#1768cc', (5, 3)), ('rrt', '#16854b', ())] if key in self.results]
+        self.views[0].show(self.grid, self.spec, baseline_paths)
+        path = self.results['nrrt']['path'] if 'nrrt' in self.results else self.live_path
+        paths = [(path, '#d03b3b', ())] if len(path) else []
+        if self.refinement_grid is not None:
+            self.views[1].master.configure(text='NIRRT* — masked ellipse, refreshed heatmap, red path')
+        self.views[1].show(self.refinement_grid if self.refinement_grid is not None else self.grid, self.spec, paths,
+                           self.heatmap if self.show_heatmap.get() else None,
+                           self.neural_mask if self.show_eligible.get() else None)
 
     def _update_metrics(self):
         for row in self.metrics.get_children():
             self.metrics.delete(row)
-        nrrt, astar = self.results.get('nrrt'), self.results.get('astar')
+        astar, rrt, nrrt = (self.results.get(key) for key in ('astar', 'rrt', 'nrrt'))
+        self.metrics.heading('nrrt', text='NIRRT* (ellipsoid)' if self.ellipsoid_refinement.get() else 'NRRT* (neural-guided)')
 
         def outcome(result, name):
             if result is None:
@@ -468,7 +769,9 @@ class PlanningApp:
                 return 'Cancelled (path retained)' if len(result['path']) else 'Cancelled'
             if len(result['path']):
                 return 'Path found'
-            return 'Budget exhausted; no path found' if name == 'nrrt' else 'No grid path exists'
+            if name == 'nrrt' and result.get('invalidated_solutions'):
+                return 'No path after mask update'
+            return 'No grid path exists' if name == 'astar' else 'No path in budget'
 
         def seconds(result, key):
             value = result.get(key) if result else None
@@ -478,16 +781,35 @@ class PlanningApp:
             return '{:.3f} px'.format(result['length']) if result and len(result['path']) else '—'
 
         astar_solution = seconds(astar, 'seconds') if astar and len(astar['path']) else '—'
-        rows = [('Status', outcome(nrrt, 'nrrt'), outcome(astar, 'astar')),
-                ('Final path length', length(nrrt), length(astar)),
-                ('First solution (search)', seconds(nrrt, 'first'), astar_solution),
-                ('Last improvement (search)', seconds(nrrt, 'best'), '—'),
-                ('Total search time', seconds(nrrt, 'seconds'), seconds(astar, 'seconds')),
-                ('Model + guidance setup', seconds(nrrt, 'setup_seconds'), '—'),
-                ('First solution incl. setup', seconds(nrrt, 'first_with_setup'), astar_solution),
-                ('Total time incl. setup', seconds(nrrt, 'total_seconds'), seconds(astar, 'seconds')),
-                ('Iterations / visited cells', str(nrrt['iterations']) if nrrt else '—', str(astar['visited']) if astar else '—'),
-                ('Neural / global sample draws', '{} / {}'.format(nrrt['neural_samples'], nrrt['uniform_samples']) if nrrt else '—', '—')]
+        def sample_draws(result):
+            return '{} / {}'.format(result['neural_samples'], result['uniform_samples']) if result else '—'
+
+        rows = [('Status', outcome(astar, 'astar'), outcome(rrt, 'rrt'), outcome(nrrt, 'nrrt')),
+                ('Final path length', length(astar), length(rrt), length(nrrt)),
+                ('First solution (search)', astar_solution, seconds(rrt, 'first'), seconds(nrrt, 'first')),
+                ('Last improvement (search)', '—', seconds(rrt, 'best'), seconds(nrrt, 'best')),
+                ('Total search time', seconds(astar, 'seconds'), seconds(rrt, 'seconds'), seconds(nrrt, 'seconds')),
+                ('Setup (planner / model)', '—', seconds(rrt, 'setup_seconds'), seconds(nrrt, 'setup_seconds')),
+                ('First solution incl. setup', astar_solution, seconds(rrt, 'first_with_setup'), seconds(nrrt, 'first_with_setup')),
+                ('Total time incl. setup', seconds(astar, 'seconds'), seconds(rrt, 'total_seconds'), seconds(nrrt, 'total_seconds')),
+                ('Iterations / visited cells', str(astar['visited']) if astar else '—',
+                 str(rrt['iterations']) if rrt else '—', str(nrrt['iterations']) if nrrt else '—'),
+                ('Neural / uniform sample draws', '—', sample_draws(rrt), sample_draws(nrrt))]
+        enabled = self.ellipsoid_refinement.get()
+        updates = nrrt.get('refinement_updates', 0) if nrrt else self.refinement_updates
+        refinement_seconds = nrrt.get('refinement_seconds', 0.0) if nrrt else self.refinement_seconds
+        rows.extend([('Ellipsoid neural updates', '—', '—', str(updates) if enabled else 'Off'),
+                     ('Refinement time (in search)', '—', '—', '{:.6f} s'.format(refinement_seconds) if enabled else '—'),
+                     ('Min neural probability', '—', '—', '{:g}'.format(nrrt['neural_probability_threshold']) if nrrt else
+                      '{:g}'.format(self.effective_neural_threshold) if self.effective_neural_threshold is not None else '—'),
+                     ('Eligible neural pixels', '—', '—', str(nrrt['guidance_points']) if nrrt else
+                      str(int(self.neural_mask.sum())) if self.neural_mask is not None else '—'),
+                     ('Skipped neural selections', '—', '—', str(nrrt['skipped_neural_samples']) if nrrt else '—'),
+                     ('Path probability constraint', '—', '—',
+                      'Every edge' if nrrt and nrrt['strict_neural_path'] else 'Targets only' if nrrt else '—'),
+                     ('Pruned vertices / paths', '—', '—',
+                      '{} / {}'.format(nrrt['pruned_vertices'], nrrt['invalidated_solutions']) if nrrt else
+                      '{} / {}'.format(self.pruned_vertices, self.invalidated_solutions))])
         for row in rows:
             self.metrics.insert('', 'end', values=row)
 
@@ -518,7 +840,7 @@ class PlanningApp:
         points.extend(pos(end, previous))
         self.chart.create_line(*points, fill='#d03b3b', width=2)
         x, y = pos(self.history[0][1], self.history[0][2])
-        self.chart.create_oval(x-3, y-3, x+3, y+3, fill='#d03b3b', outline='')
+        self.chart.create_oval(x-3, y-3, x+3, y+3, fill="#ce3939", outline='')
         for value in [min(lengths), max(lengths)]:
             _, y = pos(0, value)
             self.chart.create_text(left-7, y, text='{:.2f} px'.format(value), anchor='e')

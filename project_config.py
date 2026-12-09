@@ -5,7 +5,9 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_DATA = ROOT / 'data/random_2d'
-DEFAULT_CHECKPOINT = ROOT / 'checkpoints/icra2024_resnet50_unet.pt'
+LOCAL_CHECKPOINT = ROOT / 'runs/ellipse_training_01/best_unet.pt'
+DEFAULT_CHECKPOINT = (LOCAL_CHECKPOINT if LOCAL_CHECKPOINT.is_file()
+                      else ROOT / 'checkpoints/icra2024_resnet50_unet.pt')
 
 
 def seed_everything(seed):

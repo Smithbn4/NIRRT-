@@ -61,10 +61,11 @@ class MapSpec:
             x, y = integer(point[0], name+' x'), integer(point[1], name+' y')
             if x >= self.width or y >= self.height:
                 raise ValueError('{} must be inside the map'.format(name))
-        if len(self.obstacles) > 10:
-            raise ValueError('A maximum of 10 obstacles is allowed')
-        for obstacle in self.obstacles:
-            obstacle.validate(self.width, self.height)
+        for index, obstacle in enumerate(self.obstacles):
+            try:
+                obstacle.validate(self.width, self.height)
+            except ValueError as error:
+                raise ValueError('Obstacle {}: {}'.format(index+1, error)) from error
 
     def build_grid(self):
         self.validate()

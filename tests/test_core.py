@@ -53,15 +53,17 @@ class GridCollisionTests(unittest.TestCase):
         self.assertIsNone(planner.search_goal_parent())
         self.assertEqual(len(planner.planning()), 0)
 
-    def test_empty_neural_guidance_falls_back(self):
+    def test_empty_neural_guidance_at_rate_one_does_not_sample_uniformly(self):
         class EmptyNetwork:
             def classify_path_points(self, mask, start, goal):
                 return np.empty((0, 2), dtype=int), np.zeros_like(mask), np.zeros_like(mask)
         np.random.seed(0)
         planner = NRRTStarGNG2D((1, 1), (18, 18), 5, 150, GridMap(np.ones((20, 20))), EmptyNetwork(), 1)
         path = planner.planning()
-        self.assertGreater(len(path), 0)
-        self.assertTrue(all(not planner.env.is_collision(a, b) for a, b in zip(path[:-1], path[1:])))
+        self.assertEqual(len(path), 0)
+        self.assertEqual(planner.neural_samples, 0)
+        self.assertEqual(planner.uniform_samples, 0)
+        self.assertEqual(planner.skipped_neural_samples, 150)
 
     def test_edge_marker_does_not_wrap(self):
         inputs = network_input(np.ones((7, 9)), (0, 0), (8, 6))

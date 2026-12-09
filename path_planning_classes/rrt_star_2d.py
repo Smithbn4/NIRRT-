@@ -20,26 +20,33 @@ class RRTStar2D(RRTBase2D):
         self._planning_started = False
 
     def in_goal_region(self, point):
-        return np.linalg.norm(point-self.x_goal) <= self.step_len and not self.env.is_collision(point, self.x_goal)
+        return np.linalg.norm(point-self.x_goal) <= self.step_len and not self.is_collision(point, self.x_goal)
+
+    def is_collision(self, start, end):
+        """Validate every tree edge, including parent changes and goal links."""
+        return self.env.is_collision(start, end)
 
     def generate_random_node(self):
         return self.env.sample_free()
 
-    def expand(self, target):
+    def nearest_vertex(self, target):
         distances = np.linalg.norm(self.vertices[:self.num_vertices]-target, axis=1)
-        nearest = int(np.argmin(distances))
+        return int(np.argmin(distances))
+
+    def expand(self, target):
+        nearest = self.nearest_vertex(target)
         offset = target-self.vertices[nearest]
         distance = np.linalg.norm(offset)
         if distance < 1e-8:
             return
         point = self.vertices[nearest]+offset*min(1, self.step_len/distance)
-        if self.env.is_collision(self.vertices[nearest], point):
+        if self.is_collision(self.vertices[nearest], point):
             return
         index = self.num_vertices
         radius = min(self.step_len, self.search_radius*math.sqrt(math.log(index+1)/(index+1)))
         lengths = np.linalg.norm(self.vertices[:index]-point, axis=1)
         neighbors = [int(i) for i in np.flatnonzero(lengths <= radius)
-                     if not self.env.is_collision(self.vertices[i], point)]
+                     if not self.is_collision(self.vertices[i], point)]
         parent = nearest
         best_cost = self.cost(nearest)+np.linalg.norm(point-self.vertices[nearest])
         for candidate in neighbors:
@@ -60,10 +67,17 @@ class RRTStar2D(RRTBase2D):
             return None
         return min(self.goal_candidates, key=lambda i: self.cost(i)+np.linalg.norm(self.vertices[i]-self.x_goal))
 
+    def _on_solution_improvement(self, length):
+        """Allow informed planners to update their sampling region in place."""
+
+    def _after_iteration(self):
+        """Allow informed planners to perform scheduled sampling-region updates."""
+
     def planning(self, stop_on_first=False, progress_callback=None, cancel_check=None):
         """Measure first solution and every strict best-path improvement.
 
-        Times cover search and final extraction, excluding construction/map setup.
+        Times cover search, informed guidance refreshes, and final extraction,
+        excluding initial construction/map setup.
         The last improvement is an observed value, not proof of convergence.
         Callbacks run in the caller's thread; progress is throttled to 10 Hz.
         """
@@ -87,17 +101,21 @@ class RRTStar2D(RRTBase2D):
                 self.best_solution_seconds = elapsed
                 best_length = float(length)
                 self.convergence_history.append((iteration, elapsed, best_length))
+                self._on_solution_improvement(best_length)
 
         record_solution(0)
         for iteration in range(self.iter_max):
             if cancel_check and cancel_check():
                 self.cancelled = True
                 break
-            if stop_on_first and self.goal_candidates:
+            if stop_on_first and self.search_goal_parent() is not None:
                 break
-            self.expand(self.generate_random_node())
+            target = self.generate_random_node()
+            if target is not None:
+                self.expand(target)
             self.iterations_run = iteration+1
             record_solution(self.iterations_run)
+            self._after_iteration()
             now = time.perf_counter()
             if progress_callback and now-last_progress >= 0.1:
                 progress_callback(self)

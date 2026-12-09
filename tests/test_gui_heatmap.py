@@ -27,13 +27,13 @@ class HeatmapTests(unittest.TestCase):
             with self.subTest(scores=scores), self.assertRaises(ValueError):
                 probability_rgb(scores)
 
-    def worker(self, network, rate=0.5):
+    def worker(self, network, rate=0.5, threshold=0.5, iterations=40):
         app = PlanningApp.__new__(PlanningApp)
         app.events = queue.Queue()
         app.cancel_event = threading.Event()
         app._network = network
         spec = MapSpec(35, 19, (1, 1), (33, 17))
-        app._worker(spec, 40, 8, 100, False, rate)
+        app._worker(spec, iterations, 8, 100, False, rate, neural_probability_threshold=threshold)
         events = []
         while not app.events.empty():
             events.append(app.events.get_nowait())
@@ -54,7 +54,7 @@ class HeatmapTests(unittest.TestCase):
                 return coordinates, scores > 0.5, scores
 
         network = Network()
-        spec, events = self.worker(network, rate=1)
+        spec, events = self.worker(network, rate=1, iterations=200)
         self.assertFalse([data for event, data in events if event == 'error'])
         self.assertEqual(network.calls, 1)
         np.testing.assert_array_equal(network.arguments[0], spec.build_grid().binary_mask)
@@ -64,8 +64,8 @@ class HeatmapTests(unittest.TestCase):
         self.assertGreaterEqual(guidance['seconds'], 0)
         self.assertEqual(guidance['points'], len(coordinates))
         results = dict(data for event, data in events if event == 'result')
-        self.assertEqual(set(results), {'nrrt', 'astar'})
-        self.assertEqual(results['nrrt']['neural_samples'], 40)
+        self.assertEqual(set(results), {'nrrt', 'rrt', 'astar'})
+        self.assertEqual(results['nrrt']['neural_samples'], 200)
         self.assertEqual(results['nrrt']['uniform_samples'], 0)
         self.assertEqual(results['nrrt']['guidance_points'], len(coordinates))
         self.assertAlmostEqual(results['nrrt']['total_seconds'],
@@ -74,7 +74,7 @@ class HeatmapTests(unittest.TestCase):
                                results['nrrt']['setup_seconds']+results['nrrt']['first'])
         # The GUI run is identical to this project's NRRT* with the same query.
         np.random.seed(100)
-        baseline = NRRTStarGNG2D(spec.start, spec.goal, 8, 40, spec.build_grid(), network, 1)
+        baseline = NRRTStarGNG2D(spec.start, spec.goal, 8, 200, spec.build_grid(), network, 1)
         np.testing.assert_array_equal(results['nrrt']['path'], baseline.planning())
 
     def test_failed_neural_output_does_not_masquerade_as_nrrt(self):
@@ -92,8 +92,9 @@ class HeatmapTests(unittest.TestCase):
                 self.assertTrue(any(event == 'error' for event, _ in events))
                 self.assertFalse(any(event == 'guidance' for event, _ in events))
                 results = dict(data for event, data in events if event == 'result')
-                self.assertEqual(set(results), {'astar'})
+                self.assertEqual(set(results), {'astar', 'rrt'})
                 self.assertTrue(len(results['astar']['path']))
+                self.assertTrue(len(results['rrt']['path']))
 
     def test_shared_pipeline_filters_occupied_and_clearance_guidance(self):
         class Network:
@@ -115,7 +116,7 @@ class HeatmapTests(unittest.TestCase):
         self.assertEqual(setup.planner.neural_samples, 20)
         self.assertEqual(setup.planner.uniform_samples, 0)
 
-    def test_empty_corridor_uses_the_existing_nrrt_fallback(self):
+    def test_empty_corridor_at_rate_one_skips_neural_selections(self):
         class Network:
             def classify_path_points(self, mask, start, goal):
                 return np.empty((0, 2)), np.zeros_like(mask), np.zeros_like(mask)
@@ -126,7 +127,28 @@ class HeatmapTests(unittest.TestCase):
         self.assertEqual(guidance['points'], 0)
         nrrt = dict(data for event, data in events if event == 'result')['nrrt']
         self.assertEqual(nrrt['neural_samples'], 0)
-        self.assertEqual(nrrt['uniform_samples'], 40)
+        self.assertEqual(nrrt['uniform_samples'], 0)
+        self.assertEqual(nrrt['skipped_neural_samples'], 40)
+        self.assertEqual(len(nrrt['path']), 0)
+
+    def test_gui_threshold_controls_eligibility_independently_of_sampling_rate(self):
+        class Network:
+            def classify_path_points(self, mask, start, goal):
+                scores = np.full_like(mask, 0.7)
+                return np.flip(np.argwhere(scores > 0.5), axis=1), scores > 0.5, scores
+
+        for threshold, count in [(0.6, 35*19), (0.8, 0)]:
+            with self.subTest(threshold=threshold):
+                _, events = self.worker(Network(), rate=1, threshold=threshold)
+                self.assertFalse([data for event, data in events if event == 'error'])
+                guidance = next(data for event, data in events if event == 'guidance')
+                self.assertEqual(guidance['threshold'], threshold)
+                self.assertEqual(guidance['points'], count)
+                self.assertEqual(int(guidance['mask'].sum()), count)
+                nrrt = dict(data for event, data in events if event == 'result')['nrrt']
+                self.assertEqual(nrrt['neural_probability_threshold'], threshold)
+                self.assertEqual(nrrt['uniform_samples'], 0)
+                self.assertEqual(nrrt['skipped_neural_samples'], 40 if count == 0 else 0)
 
     def test_shared_runner_cancellation_preserves_metrics(self):
         spec = MapSpec(35, 19, (1, 1), (33, 17))
